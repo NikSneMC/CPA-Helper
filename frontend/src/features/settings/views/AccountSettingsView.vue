@@ -3,11 +3,12 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { NButton, NForm, NFormItem, NInput, NSpace, useMessage } from 'naive-ui'
 import { ShieldCheck, UserRound } from 'lucide-vue-next'
 
-import { changeCredentials, getMe } from '@/features/auth/api/authApi'
-import { setCurrentUser } from '@/features/auth/state/currentUser'
+import { changeCredentials, getMe, linkIdentity, unlinkIdentity } from '@/features/auth/api/authApi'
+import { useCurrentUser } from '@/features/auth/state/currentUser'
 import { useI18n } from '@/shared/i18n'
 
 const message = useMessage()
+const { currentUser, setCurrentUser } = useCurrentUser()
 const { errorText, t } = useI18n()
 const isLoading = ref(false)
 const isSaving = ref(false)
@@ -54,6 +55,19 @@ async function saveAccount() {
   }
 }
 
+async function toggleIdentity() {
+  try {
+    if (currentUser.value?.can_unlink) {
+      await unlinkIdentity()
+      await refresh()
+    } else {
+      window.location.assign((await linkIdentity()).url)
+    }
+  } catch (error) {
+    message.error(errorText(error, '绑定更新失败', 'Failed to update SSO link'))
+  }
+}
+
 onMounted(refresh)
 </script>
 
@@ -66,7 +80,7 @@ onMounted(refresh)
       </div>
       <NSpace>
         <NButton secondary :loading="isLoading" @click="refresh">{{ t('刷新', 'Refresh') }}</NButton>
-        <NButton type="primary" :loading="isSaving" @click="saveAccount">{{ t('保存账户', 'Save account') }}</NButton>
+        <NButton v-if="currentUser?.can_change_password" type="primary" :loading="isSaving" @click="saveAccount">{{ t('保存账户', 'Save account') }}</NButton>
       </NSpace>
     </div>
 
@@ -77,7 +91,7 @@ onMounted(refresh)
         </div>
         <div class="metric-label">{{ t('当前账号', 'Current account') }}</div>
         <div class="metric-value">{{ accountForm.username || '-' }}</div>
-        <div class="metric-footnote">{{ t('登录身份', 'Sign-in identity') }}</div>
+        <div class="metric-footnote">{{ currentUser?.profile_name || t('登录身份', 'Sign-in identity') }}</div>
       </div>
       <div class="metric-card is-purple">
         <div class="metric-icon" aria-hidden="true">
@@ -89,7 +103,14 @@ onMounted(refresh)
       </div>
     </div>
 
-    <section class="panel">
+    <NSpace v-if="currentUser?.oidc_linked || currentUser?.can_link" align="center">
+      <span v-if="currentUser.oidc_linked">{{ t('已绑定单点登录', 'SSO linked') }} · {{ currentUser.auth_method }}</span>
+      <span v-if="currentUser.profile_email">{{ currentUser.profile_email }}</span>
+      <NButton v-if="currentUser.can_link || currentUser.can_unlink" @click="toggleIdentity">
+        {{ currentUser.can_unlink ? t('解除绑定', 'Unlink SSO') : t('绑定单点登录', 'Link SSO account') }}
+      </NButton>
+    </NSpace>
+    <section v-if="currentUser?.can_change_password" class="panel">
       <div class="panel-inner">
         <h2 class="section-title">{{ t('账号与密码', 'Account and Password') }}</h2>
         <NForm :model="accountForm" label-placement="top">

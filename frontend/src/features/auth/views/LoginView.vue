@@ -15,6 +15,9 @@ const { errorText, t } = useI18n()
 const isLoading = ref(false)
 const isSetupLoading = ref(true)
 const setupRequired = ref(false)
+const localLogin = ref(false)
+const ssoLabel = ref('')
+const ssoUrl = ref('')
 const errorMessage = ref<string | null>(null)
 const form = reactive({
   username: '',
@@ -31,6 +34,21 @@ onMounted(async () => {
   try {
     const state = await getSetupState()
     setupRequired.value = state.setup_required
+    localLogin.value = state.local_login
+    if (state.oidc.enabled) {
+      ssoLabel.value = state.oidc.display_name
+      const target = typeof route.query.redirect === 'string' ? route.query.redirect : '/'
+      ssoUrl.value = `${state.oidc.login_url}?redirect=${encodeURIComponent(target)}`
+      if (route.query.error === 'denied') {
+        errorMessage.value = t('账号无权访问，请联系管理员', 'Access denied. Check account and group access with your administrator.')
+      } else if (route.query.error === 'collision') {
+        errorMessage.value = t('账号已存在，请先登录原账号再绑定', 'Account already exists. Sign in locally to link it first.')
+      } else if (route.query.error) {
+        errorMessage.value = t('单点登录失败，请重试', 'SSO failed or expired. Please try again.')
+      } else if (state.oidc.auto_redirect && !route.query.manual) {
+        window.location.replace(ssoUrl.value)
+      }
+    }
   } catch (error) {
     errorMessage.value = errorText(error, '初始化状态加载失败', 'Failed to load setup state')
   } finally {
@@ -100,7 +118,10 @@ async function handleSubmit() {
           {{ t('账号一旦创建，不允许删除，只允许禁用，请谨慎操作。', 'Accounts cannot be deleted after creation. They can only be disabled, so proceed carefully.') }}
         </NAlert>
 
-        <NForm :model="form" label-placement="top" @submit.prevent="handleSubmit">
+        <NButton v-if="ssoUrl" tag="a" :href="ssoUrl" block type="primary" class="auth-alert">
+          {{ t('登录方式：', 'Sign in with ') + ssoLabel }}
+        </NButton>
+        <NForm v-if="localLogin" :model="form" label-placement="top" @submit.prevent="handleSubmit">
           <NFormItem :label="t('账号', 'Account')" path="username">
             <NInput v-model:value="form.username" autocomplete="username" />
           </NFormItem>

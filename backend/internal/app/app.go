@@ -20,9 +20,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"cpa-helper/backend/internal/app/web"
+	"cpa-helper/backend/internal/oidc"
 	"cpa-helper/backend/internal/platform/cpahttp"
 	"cpa-helper/backend/internal/security"
 	backendMigrations "cpa-helper/backend/migrations"
@@ -48,6 +50,10 @@ var defaultKeeperPriorityRules = map[string]int{
 }
 
 type App struct {
+	usernameMu       sync.RWMutex
+	proxy            proxyOverrides
+	sso              oidc.Provider
+	flows            loginFlows
 	db               *sql.DB
 	repoRoot         string
 	dataDir          string
@@ -113,6 +119,14 @@ func NewWithOptions(ctx context.Context, options NewOptions) (*App, error) {
 			return nil, err
 		}
 	}
+	auth, err := oidc.Load()
+	if err != nil {
+		return nil, err
+	}
+	proxy, err := loadProxyOverrides()
+	if err != nil {
+		return nil, err
+	}
 	db, err := openRuntimeDB(paths, false)
 	if err != nil {
 		return nil, err
@@ -121,6 +135,8 @@ func NewWithOptions(ctx context.Context, options NewOptions) (*App, error) {
 	frontendDist, frontendEnv := frontendDistDir(paths.RepoRoot)
 	frontendFS, _ := web.DistFS()
 	app := &App{
+		proxy:        proxy,
+		sso:          oidc.Provider{Config: auth},
 		db:           db,
 		repoRoot:     paths.RepoRoot,
 		dataDir:      paths.DataDir,
@@ -143,6 +159,23 @@ func NewWithOptions(ctx context.Context, options NewOptions) (*App, error) {
 	if _, err := app.loadConfig(ctx); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if auth.Mode == "oidc" {
+		count, err := app.userCount(ctx)
+		if err != nil {
+			db.Close()
+			return nil, err
+		}
+		if count == 0 && (!auth.AllowSignup || len(auth.AdminGroups)+len(auth.AdminSubjects) == 0) {
+			db.Close()
+			return nil, errors.New("empty OIDC installation requires signup and an admin group or subject")
+		}
+	}
+	if auth.Issuer != "" {
+		if err := app.syncStoredProfiles(ctx); err != nil {
+			db.Close()
+			return nil, err
+		}
 	}
 	if options.StartBackground {
 		app.startBackground(ctx)
@@ -594,6 +627,7 @@ func (a *App) loadConfig(ctx context.Context) (AppConfig, error) {
 		ProxyURL: strings.TrimSpace(litellmProxyURL),
 	}
 	cfg.ModelRequestURL = nonBlank(strings.TrimRight(strings.TrimSpace(modelRequestURL), "/"), cfg.Collector.CLIProxyURL)
+	a.proxy.apply(&cfg)
 	return cfg, nil
 }
 
@@ -644,13 +678,18 @@ func (a *App) saveConfig(ctx context.Context, cfg AppConfig) error {
 	}
 	_, err = a.db.ExecContext(ctx, `
 		UPDATE app_settings
-		SET collector_enabled = ?, cliaproxy_url = ?, management_key = ?, queue_name = ?,
+		SET collector_enabled = COALESCE(?, collector_enabled), cliaproxy_url = COALESCE(?, cliaproxy_url),
+      management_key = COALESCE(?, management_key), queue_name = ?,
 		    batch_size = ?, poll_interval_seconds = ?, retry_interval_seconds = ?,
 		    codex_keeper_settings = ?, codex_keeper_priority_rules = ?,
 		    litellm_proxy_enabled = ?, litellm_proxy_url = ?,
-		    model_request_url = ?, session_secret = ?, updated_at = ?
+		    model_request_url = COALESCE(?, model_request_url), session_secret = ?, updated_at = ?
 		WHERE id = 1
-	`, cfg.Collector.Enabled, strings.TrimRight(strings.TrimSpace(cfg.Collector.CLIProxyURL), "/"), strings.TrimSpace(cfg.Collector.ManagementKey), strings.TrimSpace(cfg.Collector.QueueName), cfg.Collector.BatchSize, cfg.Collector.PollIntervalSeconds, cfg.Collector.RetryIntervalSeconds, string(keeperBytes), string(rulesBytes), cfg.LiteLLMProxy.Enabled, strings.TrimSpace(cfg.LiteLLMProxy.ProxyURL), strings.TrimRight(strings.TrimSpace(cfg.ModelRequestURL), "/"), cfg.SessionSecret, dbTime(time.Now()))
+	`, storedSetting(a.proxy.enabled != nil, cfg.Collector.Enabled),
+		storedSetting(a.proxy.baseURL != "", strings.TrimRight(strings.TrimSpace(cfg.Collector.CLIProxyURL), "/")),
+		storedSetting(a.proxy.key != "", strings.TrimSpace(cfg.Collector.ManagementKey)),
+		strings.TrimSpace(cfg.Collector.QueueName), cfg.Collector.BatchSize, cfg.Collector.PollIntervalSeconds, cfg.Collector.RetryIntervalSeconds, string(keeperBytes), string(rulesBytes), cfg.LiteLLMProxy.Enabled, strings.TrimSpace(cfg.LiteLLMProxy.ProxyURL),
+		storedSetting(a.proxy.modelURL != "", strings.TrimRight(strings.TrimSpace(cfg.ModelRequestURL), "/")), cfg.SessionSecret, dbTime(time.Now()))
 	return err
 }
 
@@ -936,6 +975,17 @@ func readSessionToken(token, secret string) (*security.Identity, bool) {
 }
 
 type AuthUser struct {
+	ProfileUsername string `json:"profile_username"`
+	ProfileName     string `json:"profile_name"`
+	ProfileEmail    string `json:"profile_email"`
+	AuthMethod      string `json:"auth_method"`
+	PasswordSet     bool   `json:"password_set"`
+	Linked          bool   `json:"oidc_linked"`
+	CanChange       bool   `json:"can_change_password"`
+	CanLink         bool   `json:"can_link"`
+	CanUnlink       bool   `json:"can_unlink"`
+	Managed         bool   `json:"oidc_roles"`
+
 	ID                 int    `json:"id"`
 	Username           string `json:"username"`
 	IsAdmin            bool   `json:"is_admin"`
@@ -955,21 +1005,34 @@ func (a *App) currentUser(ctx context.Context, r *http.Request) (*AuthUser, erro
 	if !ok {
 		return nil, authenticationError("登录会话已失效")
 	}
-	var row *sql.Row
-	if identity.UserID != nil {
-		row = a.db.QueryRowContext(ctx, `SELECT id, username, is_admin FROM users WHERE id = ? AND disabled_at IS NULL`, *identity.UserID)
-	} else if identity.Username != nil {
-		row = a.db.QueryRowContext(ctx, `SELECT id, username, is_admin FROM users WHERE username = ? AND disabled_at IS NULL`, *identity.Username)
-	} else {
+	// A username can now move between accounts. Only immutable IDs identify sessions.
+	if identity.UserID == nil {
 		return nil, authenticationError("登录会话已失效")
 	}
-	user := AuthUser{}
-	if err := row.Scan(&user.ID, &user.Username, &user.IsAdmin); err != nil {
+	user := AuthUser{AuthMethod: "local", Managed: a.sso.Managed}
+	var link sql.NullInt64
+	row := a.db.QueryRowContext(ctx, `SELECT u.id,u.username,u.is_admin,u.password_hash IS NOT NULL AND u.password_salt IS NOT NULL,i.id,
+  COALESCE(i.profile_username,''),COALESCE(i.profile_name,''),COALESCE(i.email,'')
+		FROM users u LEFT JOIN user_identities i ON i.user_id=u.id AND i.issuer=?
+		WHERE u.disabled_at IS NULL AND u.id=?`, a.sso.Issuer, *identity.UserID)
+	if err := row.Scan(&user.ID, &user.Username, &user.IsAdmin, &user.PasswordSet, &link, &user.ProfileUsername, &user.ProfileName, &user.ProfileEmail); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, authenticationError("登录会话已失效")
 		}
 		return nil, err
 	}
+	user.Linked = link.Valid
+	if identity.IdentityID != 0 {
+		if !link.Valid || identity.IdentityID != link.Int64 {
+			return nil, authenticationError("登录会话已失效")
+		}
+		user.AuthMethod = "oidc"
+	} else if !a.localAllowed(user.IsAdmin) {
+		return nil, authenticationError("登录会话已失效")
+	}
+	user.CanChange = user.PasswordSet && user.AuthMethod == "local"
+	user.CanLink = a.sso.Mode == "mixed" && !user.Linked && user.CanChange
+	user.CanUnlink = a.sso.Mode == "mixed" && user.Linked && user.CanChange && !a.sso.Managed
 	return &user, nil
 }
 
@@ -993,10 +1056,6 @@ func (a *App) adminUser(ctx context.Context, r *http.Request) (*AuthUser, error)
 		return nil, forbiddenError("需要管理员权限")
 	}
 	return user, nil
-}
-
-func setSessionCookie(w http.ResponseWriter, userID int, secret string) error {
-	return security.SetSessionCookie(w, userID, secret)
 }
 
 func clearSessionCookie(w http.ResponseWriter) {

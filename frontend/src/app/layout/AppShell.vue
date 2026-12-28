@@ -270,7 +270,7 @@ async function handleLogout() {
   setCurrentUser(null)
   hasLoadedUser.value = true
   message.success(t('已退出登录', 'Signed out'))
-  await router.push('/login')
+  await router.push('/login?manual=1')
 }
 
 function cycleTheme() {

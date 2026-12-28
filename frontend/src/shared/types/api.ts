@@ -1,10 +1,19 @@
 export type ThemePreference = 'system' | 'light' | 'dark'
 
 export interface AuthUser {
+  profile_username: string
+  profile_name: string
+  profile_email: string
   id: number
   username: string
   is_admin: boolean
   must_change_password: boolean
+  auth_method: 'local' | 'oidc'
+  oidc_linked: boolean
+  oidc_roles: boolean
+  can_change_password: boolean
+  can_link: boolean
+  can_unlink: boolean
 }
 
 export interface LoginPayload {
@@ -18,6 +27,8 @@ export interface ChangeCredentialsPayload {
 }
 
 export interface SetupState {
+  local_login: boolean
+  oidc: { enabled: boolean; auto_redirect: boolean; display_name: string; login_url: string }
   setup_required: boolean
 }
 
@@ -28,6 +39,7 @@ export interface FirstAdminSetupPayload {
 }
 
 export interface SettingsResponse {
+  managed: Record<'cliaproxy_url' | 'management_key' | 'model_request_url' | 'collector_enabled', boolean>
   cliaproxy_url: string
   model_request_url: string
   management_key: string
@@ -574,6 +586,7 @@ export interface UserSummary {
   is_admin: boolean
   nickname: string
   disabled_at: string | null
+  oidc_linked: boolean
   password_set: boolean
   created_at: string
   updated_at: string

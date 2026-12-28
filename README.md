@@ -317,6 +317,10 @@ When `frontend/dist` exists, the backend serves the built single-page applicatio
 
 ## Configuration
 
+### Single sign-on
+
+Local login is the default. See [OpenID Connect setup](docs/oidc.md) for Docker, NixOS, group-based access, and migration of existing accounts.
+
 ### CLIProxyAPI / CPAMC
 
 Use the System Settings page to configure:
@@ -326,6 +330,35 @@ Use the System Settings page to configure:
 - **Management key**: used to access the CLIProxyAPI Management API.
 - **Enable local collector**: when enabled, CPA-Helper reads events from the usage queue and writes them to the local database.
 - **Batch size, polling interval and retry interval**: control local collector throughput and failure retry behavior.
+
+#### Deployment overrides
+
+Set any of these environment variables at startup to manage the corresponding setting outside the web UI:
+
+```dotenv
+CPA_HELPER_CLIPROXY_URL=http://127.0.0.1:8317
+CPA_HELPER_MANAGEMENT_KEY_FILE=/run/secrets/cliproxy-management-key
+CPA_HELPER_MODEL_REQUEST_URL=https://api.example.org
+CPA_HELPER_COLLECTOR_ENABLED=true
+```
+
+`CPA_HELPER_MANAGEMENT_KEY_FILE` takes precedence over `CPA_HELPER_MANAGEMENT_KEY`. Supply the actual management key, not its server-side hash. Both forms require an explicit `CPA_HELPER_CLIPROXY_URL` so the destination cannot be changed through the UI. Use HTTPS for remote connections. The service must be able to read the key file; an unreadable or empty file prevents startup. Do not put key contents in Nix expressions or commit them to source control.
+
+The settings API hides externally supplied keys and rejects writes to managed fields. Saving other settings preserves the original SQLite values. Restart after rotating a key or changing overrides. Unset variables restore the corresponding database settings. Disabling collection stops local queue consumption; it does not disable upstream usage statistics or management API access.
+
+NixOS example:
+
+```nix
+services.cpa-helper = {
+  enable = true;
+  cliProxy = {
+    url = "http://127.0.0.1:8317";
+    managementKeyFile = "/run/secrets/cliproxy-management-key";
+    modelRequestUrl = "https://api.example.org";
+  };
+  collector.enable = true; # false forces collection off; null uses SQLite
+};
+```
 
 ### User Balances
 

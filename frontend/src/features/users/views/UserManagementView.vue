@@ -27,6 +27,7 @@ import {
   updateUser,
   updateUserQuota,
 } from '@/features/users/api/usersApi'
+import { useCurrentUser } from '@/features/auth/state/currentUser'
 import { useI18n } from '@/shared/i18n'
 import type { UserSummary } from '@/shared/types/api'
 import { formatCompact, formatDateTime, formatInteger, formatUsd } from '@/shared/utils/format'
@@ -45,7 +46,9 @@ const userNickname = ref('')
 const quotaUnlimited = ref(true)
 const quotaLifetimeUsd = ref(0)
 const quotaMonthlyUsd = ref(0)
-const isEditingFirstUser = computed(() => editingUserId.value === 1)
+const { currentUser } = useCurrentUser()
+const editedUser = computed(() => users.value.find((u) => u.id === editingUserId.value))
+const roleLocked = computed(() => editingUserId.value === 1 || (editedUser.value?.oidc_linked && currentUser.value?.oidc_roles))
 
 interface UserMetricCard {
   key: string
@@ -191,7 +194,7 @@ function editUser(row: UserSummary) {
   editingUserId.value = row.id
   userAccount.value = row.username
   userPassword.value = ''
-  isUserAdmin.value = row.id === 1 ? true : row.is_admin
+  isUserAdmin.value = row.is_admin
   userNickname.value = row.nickname
   quotaUnlimited.value = row.quota.unlimited
   quotaLifetimeUsd.value = row.quota.lifetime_quota_usd ?? 0
@@ -256,7 +259,7 @@ async function saveUser() {
     const payload = {
       username,
       password: password || undefined,
-      is_admin: isEditingFirstUser.value ? true : isUserAdmin.value,
+      is_admin: isUserAdmin.value,
       nickname,
     }
     const saved =
@@ -290,6 +293,12 @@ const columns = computed<DataTableColumns<UserSummary>>(() => [
     key: 'username',
     width: 130,
     render: (row) => row.username,
+  },
+  {
+    title: t('登录方式', 'Sign-in'),
+    key: 'oidc_linked',
+    width: 110,
+    render: (row) => row.oidc_linked ? (row.password_set ? t('本地 + SSO', 'Local + SSO') : 'SSO') : t('本地', 'Local'),
   },
   {
     title: t('角色', 'Role'),
@@ -515,6 +524,7 @@ onMounted(refresh)
         <NFormItem :label="t('用户昵称', 'User nickname')" required>
           <NInput
             v-model:value="userNickname"
+            :disabled="editedUser?.oidc_linked"
             :placeholder="t('例如：研发用户', 'Example: Engineering user')"
             @keyup.enter="saveUser"
           />
@@ -528,7 +538,7 @@ onMounted(refresh)
             @keyup.enter="saveUser"
           />
         </NFormItem>
-        <NFormItem :label="t('密码', 'Password')" :required="editingUserId === null">
+        <NFormItem v-if="!editedUser?.oidc_linked || editedUser.password_set" :label="t('密码', 'Password')" :required="editingUserId === null">
           <NInput
             v-model:value="userPassword"
             type="password"
@@ -539,7 +549,7 @@ onMounted(refresh)
           />
         </NFormItem>
         <NFormItem :label="t('是否设为管理员', 'Set as admin')">
-          <NSwitch v-model:value="isUserAdmin" :disabled="isEditingFirstUser" />
+          <NSwitch v-model:value="isUserAdmin" :disabled="roleLocked" />
         </NFormItem>
         <NFormItem :label="t('余额设置', 'Balance settings')">
           <div class="quota-unlimited-row">

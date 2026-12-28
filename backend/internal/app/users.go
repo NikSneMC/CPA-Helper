@@ -35,6 +35,7 @@ type apiKeyPayload struct {
 }
 
 type UserRecord struct {
+	OIDCLinked           bool
 	ID                   int
 	Username             string
 	IsAdmin              bool
@@ -95,6 +96,7 @@ type UserApiKeySummary struct {
 }
 
 type UserSummaryResponse struct {
+	OIDCLinked            bool                    `json:"oidc_linked"`
 	ID                    int                     `json:"id"`
 	Username              string                  `json:"username"`
 	IsAdmin               bool                    `json:"is_admin"`
@@ -396,6 +398,8 @@ func (a *App) createUser(ctx context.Context, payload userPayload) (UserSummaryR
 }
 
 func (a *App) updateUser(ctx context.Context, id int, payload userPayload) (UserSummaryResponse, error) {
+	a.usernameMu.RLock()
+	defer a.usernameMu.RUnlock()
 	user, err := a.getUser(ctx, id)
 	if err != nil {
 		return UserSummaryResponse{}, err
@@ -408,7 +412,16 @@ func (a *App) updateUser(ctx context.Context, id int, payload userPayload) (User
 	if err != nil {
 		return UserSummaryResponse{}, err
 	}
-	if firstID != nil && user.ID == *firstID && !payload.IsAdmin {
+	if user.OIDCLinked && strings.TrimSpace(payload.Nickname) != user.Nickname {
+		return UserSummaryResponse{}, forbiddenError("昵称由身份提供商管理")
+	}
+	if user.OIDCLinked && a.sso.Managed && user.IsAdmin != payload.IsAdmin {
+		return UserSummaryResponse{}, forbiddenError("角色由身份提供商管理")
+	}
+	if user.OIDCLinked && user.PasswordHash == nil && payload.Password != nil && strings.TrimSpace(*payload.Password) != "" {
+		return UserSummaryResponse{}, forbiddenError("单点登录账号不能设置本地密码")
+	}
+	if firstID != nil && user.ID == *firstID && user.IsAdmin && !payload.IsAdmin {
 		return UserSummaryResponse{}, conflictError("第一个管理员账号不能取消管理员权限")
 	}
 	nickname := strings.TrimSpace(payload.Nickname)
@@ -636,7 +649,8 @@ func (a *App) generateUniqueAPIKey(ctx context.Context) (string, error) {
 const userSelectColumns = `id, username, is_admin, nickname, CAST(disabled_at AS TEXT), password_hash, password_salt,
 	CAST(created_at AS TEXT), CAST(updated_at AS TEXT), quota_lifetime_usd, quota_monthly_usd,
 	CAST(quota_started_at AS TEXT), quota_month, quota_month_used_usd, CAST(quota_paused_at AS TEXT),
-	quota_pause_reason, quota_sync_error, quota_unpriced_records`
+	quota_pause_reason, quota_sync_error, quota_unpriced_records,
+	EXISTS(SELECT 1 FROM user_identities WHERE user_id=users.id)`
 
 func (a *App) allUsers(ctx context.Context) ([]UserRecord, error) {
 	rows, err := a.db.QueryContext(ctx, `SELECT `+userSelectColumns+` FROM users ORDER BY id`)
@@ -668,7 +682,7 @@ func scanUser(scanner userScanner) (UserRecord, error) {
 		&user.ID, &user.Username, &user.IsAdmin, &user.Nickname, &disabledAt,
 		&passwordHash, &passwordSalt, &createdAt, &updatedAt, &quotaLifetime,
 		&quotaMonthly, &quotaStartedAt, &user.QuotaMonth, &quotaMonthUsed,
-		&quotaPausedAt, &quotaPauseReason, &quotaSyncError, &quotaUnpriced,
+		&quotaPausedAt, &quotaPauseReason, &quotaSyncError, &quotaUnpriced, &user.OIDCLinked,
 	)
 	if err != nil {
 		return UserRecord{}, err
@@ -970,6 +984,7 @@ func userSummaryResponse(user UserRecord, keys []UserApiKeySummary, usage userUs
 		IsAdmin:               user.IsAdmin,
 		Nickname:              user.Nickname,
 		DisabledAt:            user.DisabledAt,
+		OIDCLinked:            user.OIDCLinked,
 		PasswordSet:           user.PasswordHash != nil && user.PasswordSalt != nil,
 		CreatedAt:             user.CreatedAt,
 		UpdatedAt:             user.UpdatedAt,

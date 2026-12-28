@@ -37,7 +37,7 @@ export function getMe(): Promise<AuthUser> {
 }
 
 export function getSetupState(): Promise<SetupState> {
-  return apiClient.get<SetupState>('/auth/setup')
+  return apiClient.get<SetupState>('/auth/providers')
 }
 
 export function setupFirstAdmin(payload: FirstAdminSetupPayload): Promise<AuthUser> {
@@ -50,4 +50,12 @@ export function changeCredentials(payload: ChangeCredentialsPayload): Promise<Au
 
 export function logout(): Promise<{ ok: boolean }> {
   return apiClient.post<{ ok: boolean }>('/auth/logout')
+}
+
+export function linkIdentity() {
+  return apiClient.post<{ url: string }>('/auth/oidc/link', {})
+}
+
+export function unlinkIdentity() {
+  return apiClient.delete('/auth/oidc/link')
 }

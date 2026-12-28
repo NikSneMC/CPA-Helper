@@ -52,6 +52,24 @@ func DoJSON(ctx context.Context, client *http.Client, method, target string, hea
 			req.Header.Add(key, value)
 		}
 	}
+	// Go forwards custom headers such as X-Management-Key across origins by default.
+	if req.Header.Get("X-Management-Key") != "" {
+		scoped := *client
+		scoped.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if next.URL.Scheme != req.URL.Scheme || next.URL.Host != req.URL.Host || len(via) >= 10 {
+				return http.ErrUseLastResponse
+			}
+			if client.CheckRedirect != nil {
+				return client.CheckRedirect(next, via)
+			}
+			return nil
+		}
+		return readResponse(&scoped, req)
+	}
+	return readResponse(client, req)
+}
+
+func readResponse(client *http.Client, req *http.Request) (*http.Response, []byte, error) {
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, err

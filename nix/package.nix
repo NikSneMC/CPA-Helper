@@ -38,7 +38,7 @@ buildGoModule {
 
   src = ../backend;
 
-  vendorHash = "sha256-c7FnmUKSz1xLy9y9Fj0ILhd3yQqGuFobkBBnwmaxh3k=";
+  vendorHash = "sha256-jd5DSdO6x/tGCfXeYf9rhUYH9YTUuGRFM8I9Qva/xhA=";
 
   subPackages = [ "cmd/cpa-helper" ];
 

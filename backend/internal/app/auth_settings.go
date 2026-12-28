@@ -41,8 +41,16 @@ const apiKeySyncMissingConfigMessage = "CPA 配置未完成：请先到「系统
 
 func (a *App) handleAuth(w http.ResponseWriter, r *http.Request) error {
 	path := strings.TrimPrefix(r.URL.Path, "/api/auth")
+	w.Header().Set("Cache-Control", "no-store")
 	switch path {
+	case "/providers":
+		return a.providers(w, r)
+	case "/oidc/login", "/oidc/callback", "/oidc/link":
+		return a.handleOIDC(w, r, path)
 	case "/login":
+		if !a.localAllowed(true) {
+			return forbiddenError("本地登录已禁用")
+		}
 		if err := requireMethod(r, http.MethodPost); err != nil {
 			return err
 		}
@@ -52,6 +60,9 @@ func (a *App) handleAuth(w http.ResponseWriter, r *http.Request) error {
 			return a.handleSetupState(w, r)
 		}
 		if r.Method == http.MethodPost {
+			if a.sso.Mode == "oidc" {
+				return forbiddenError("本地登录已禁用")
+			}
 			return a.handleSetupFirstAdmin(w, r)
 		}
 		return methodNotAllowed()
@@ -105,16 +116,19 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) error {
 		}
 		return err
 	}
-	if disabled || hash == nil || salt == nil || !verifyPassword(payload.Password, *salt, *hash) {
+	if !a.localAllowed(user.IsAdmin) || disabled || hash == nil || salt == nil || !verifyPassword(payload.Password, *salt, *hash) {
 		return authenticationError("用户名或密码不正确")
 	}
 	cfg, err := a.loadConfig(r.Context())
 	if err != nil {
 		return err
 	}
-	if err := setSessionCookie(w, user.ID, cfg.SessionSecret); err != nil {
+	if err := a.localCookie(w, user.ID, cfg.SessionSecret); err != nil {
 		return err
 	}
+	user.AuthMethod = "local"
+	user.PasswordSet = true
+	user.CanChange = true
 	writeJSON(w, http.StatusOK, user)
 	return nil
 }
@@ -124,7 +138,7 @@ func (a *App) handleSetupState(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"setup_required": count == 0})
+	writeJSON(w, http.StatusOK, map[string]bool{"setup_required": count == 0 && a.sso.Mode != "oidc"})
 	return nil
 }
 
@@ -165,10 +179,10 @@ func (a *App) handleSetupFirstAdmin(w http.ResponseWriter, r *http.Request) erro
 	if err != nil {
 		return err
 	}
-	if err := setSessionCookie(w, int(id), cfg.SessionSecret); err != nil {
+	if err := a.localCookie(w, int(id), cfg.SessionSecret); err != nil {
 		return err
 	}
-	writeJSON(w, http.StatusOK, AuthUser{ID: int(id), Username: username, IsAdmin: true})
+	writeJSON(w, http.StatusOK, AuthUser{ID: int(id), Username: username, IsAdmin: true, AuthMethod: "local", PasswordSet: true, CanChange: true, CanLink: a.sso.Mode == "mixed"})
 	return nil
 }
 
@@ -176,6 +190,9 @@ func (a *App) handleChangeCredentials(w http.ResponseWriter, r *http.Request) er
 	current, err := a.currentUser(r.Context(), r)
 	if err != nil {
 		return err
+	}
+	if !current.CanChange {
+		return forbiddenError("请使用本地账号登录")
 	}
 	var payload changeCredentialsRequest
 	if err := decodeJSON(r, &payload); err != nil {
@@ -210,7 +227,7 @@ func (a *App) handleChangeCredentials(w http.ResponseWriter, r *http.Request) er
 	if err != nil {
 		return err
 	}
-	if err := setSessionCookie(w, current.ID, cfg.SessionSecret); err != nil {
+	if err := a.localCookie(w, current.ID, cfg.SessionSecret); err != nil {
 		return err
 	}
 	writeJSON(w, http.StatusOK, current)
@@ -293,7 +310,7 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) error {
 		if err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, settingsResponse(cfg))
+		writeJSON(w, http.StatusOK, a.settingsResponse(cfg))
 		return nil
 	case http.MethodPut:
 		var payload settingsUpdateRequest
@@ -303,6 +320,9 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) error {
 		cfg, err := a.loadConfig(r.Context())
 		if err != nil {
 			return err
+		}
+		if (payload.CLIProxyURL != nil && a.proxy.baseURL != "") || (payload.ManagementKey != nil && a.proxy.key != "") || (payload.ModelRequestURL != nil && a.proxy.modelURL != "") || (payload.CollectorEnabled != nil && a.proxy.enabled != nil) {
+			return forbiddenError("该设置由环境变量管理")
 		}
 		if payload.CLIProxyURL != nil {
 			value := strings.TrimRight(strings.TrimSpace(*payload.CLIProxyURL), "/")
@@ -352,19 +372,24 @@ func (a *App) handleSettings(w http.ResponseWriter, r *http.Request) error {
 		if err := a.saveConfig(r.Context(), cfg); err != nil {
 			return err
 		}
-		writeJSON(w, http.StatusOK, settingsResponse(cfg))
+		writeJSON(w, http.StatusOK, a.settingsResponse(cfg))
 		return nil
 	default:
 		return methodNotAllowed()
 	}
 }
 
-func settingsResponse(cfg AppConfig) map[string]any {
+func (a *App) settingsResponse(cfg AppConfig) map[string]any {
 	collector := cfg.Collector
+	key := collector.ManagementKey
+	if a.proxy.key != "" {
+		key = ""
+	}
 	return map[string]any{
+		"managed":                map[string]bool{"cliaproxy_url": a.proxy.baseURL != "", "management_key": a.proxy.key != "", "model_request_url": a.proxy.modelURL != "", "collector_enabled": a.proxy.enabled != nil},
 		"cliaproxy_url":          collector.CLIProxyURL,
 		"model_request_url":      cfg.ModelRequestURL,
-		"management_key":         collector.ManagementKey,
+		"management_key":         key,
 		"management_key_set":     strings.TrimSpace(collector.ManagementKey) != "",
 		"collector_enabled":      collector.Enabled,
 		"queue_name":             collector.QueueName,

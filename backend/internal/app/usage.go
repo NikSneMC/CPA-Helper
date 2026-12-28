@@ -85,6 +85,8 @@ type usageRedactionOptions struct {
 }
 
 func (a *App) handleUsage(w http.ResponseWriter, r *http.Request) error {
+	a.usernameMu.RLock()
+	defer a.usernameMu.RUnlock()
 	user, err := a.readyUser(r.Context(), r)
 	if err != nil {
 		return err
@@ -1256,6 +1258,9 @@ func (a *App) saveUsageMessage(ctx context.Context, raw []byte) (UsageRecord, bo
 	if err != nil {
 		return UsageRecord{}, false, err
 	}
+	// Keep the owner snapshot, record and quota charge under the same username.
+	a.usernameMu.RLock()
+	defer a.usernameMu.RUnlock()
 	usageUsername, description, err := a.usageOwnerSnapshot(ctx, normalized.APIKeyHash)
 	if err != nil {
 		return UsageRecord{}, false, err

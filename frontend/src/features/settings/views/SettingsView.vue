@@ -22,7 +22,7 @@ import {
   updateSettings,
 } from '@/features/settings/api/settingsApi'
 import { useI18n } from '@/shared/i18n'
-import type { CollectorStatus, SettingsUpdatePayload } from '@/shared/types/api'
+import type { CollectorStatus, SettingsResponse, SettingsUpdatePayload } from '@/shared/types/api'
 import { formatDateTime, formatInteger } from '@/shared/utils/format'
 
 const message = useMessage()
@@ -30,6 +30,14 @@ const { errorText, serverText, t } = useI18n()
 const isLoading = ref(false)
 const isSaving = ref(false)
 const collectorStatus = ref<CollectorStatus | null>(null)
+
+const managed = ref<SettingsResponse['managed']>({
+  cliaproxy_url: false,
+  model_request_url: false,
+  management_key: false,
+  collector_enabled: false,
+})
+const managedLabel = computed(() => t('由环境变量管理', 'Managed by environment'))
 
 const settingsForm = reactive({
   cliaproxy_url: 'http://127.0.0.1:8317',
@@ -71,6 +79,7 @@ async function refresh() {
       getSettings(),
       getCollectorStatus(),
     ])
+    managed.value = settings.managed
     settingsForm.cliaproxy_url = settings.cliaproxy_url
     settingsForm.model_request_url = settings.model_request_url
     settingsForm.management_key = settings.management_key
@@ -98,6 +107,10 @@ async function saveSettings() {
       poll_interval_seconds: settingsForm.poll_interval_seconds,
       retry_interval_seconds: settingsForm.retry_interval_seconds,
     }
+    if (managed.value.cliaproxy_url) delete payload.cliaproxy_url
+    if (managed.value.model_request_url) delete payload.model_request_url
+    if (managed.value.management_key) delete payload.management_key
+    if (managed.value.collector_enabled) delete payload.collector_enabled
     const saved = await updateSettings(payload)
     settingsForm.management_key = saved.management_key
     message.success(t('设置已保存', 'Settings saved'))
@@ -164,17 +177,21 @@ onMounted(refresh)
       <section class="panel">
         <div class="panel-inner">
           <h2 class="section-title">{{ t('采集配置', 'Collection Settings') }}</h2>
+          <NAlert v-if="Object.values(managed).some(Boolean)" type="info">
+            {{ t('灰色字段由环境变量管理，无法在此修改。', 'Disabled fields are managed by environment variables.') }}
+          </NAlert>
           <NForm :model="settingsForm" label-placement="top">
             <div class="form-grid">
               <div class="field-stack">
                 <div class="field-label">{{ t('CLIProxyAPI 地址', 'CLIProxyAPI URL') }}</div>
-                <NInput v-model:value="settingsForm.cliaproxy_url" />
+                <NInput v-model:value="settingsForm.cliaproxy_url" :disabled="managed.cliaproxy_url" />
                 <div class="form-help">{{ t('用于采集队列、API Key 同步和管理接口。', 'Used for collection queues, API key sync, and management APIs.') }}</div>
               </div>
               <div class="field-stack">
                 <div class="field-label">{{ t('模型请求地址（例如：填写CPA外网地址）', 'Model request URL (for example, CPA public URL)') }}</div>
                 <NInput
                   v-model:value="settingsForm.model_request_url"
+                  :disabled="managed.model_request_url"
                   :placeholder="t('例如：http://192.168.26.50:8317', 'Example: http://192.168.26.50:8317')"
                 />
                 <div class="form-help">{{ t('仅用于 API 密钥页「请求测试」生成 URL 和示例。', 'Only used to generate URLs and examples for request tests on the API keys page.') }}</div>
@@ -182,13 +199,14 @@ onMounted(refresh)
               <NFormItem :label="t('管理密钥', 'Management key')">
                 <NInput
                   v-model:value="settingsForm.management_key"
+                  :disabled="managed.management_key"
                   type="password"
                   show-password-on="mousedown"
-                  :placeholder="t('请输入 CLIProxyAPI 管理密钥', 'Enter the CLIProxyAPI management key')"
+                  :placeholder="managed.management_key ? managedLabel : t('请输入 CLIProxyAPI 管理密钥', 'Enter the CLIProxyAPI management key')"
                 />
               </NFormItem>
               <NFormItem :label="t('开启本地采集', 'Enable local collection')">
-                <NSwitch v-model:value="settingsForm.collector_enabled" />
+                <NSwitch v-model:value="settingsForm.collector_enabled" :disabled="managed.collector_enabled" />
               </NFormItem>
               <NFormItem :label="t('批量读取数', 'Batch size')">
                 <NInputNumber v-model:value="settingsForm.batch_size" :min="1" :max="1000" />

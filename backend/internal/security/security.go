@@ -21,8 +21,9 @@ const (
 )
 
 type Identity struct {
-	UserID   *int
-	Username *string
+	IdentityID int64
+	UserID     *int
+	Username   *string
 }
 
 func CreateSalt() (string, error) {
@@ -76,7 +77,15 @@ func MaskSecret(value *string) string {
 }
 
 func SetSessionCookie(w http.ResponseWriter, userID int, secret string) error {
-	token, err := createSessionToken(userID, secret)
+	return SetLoginCookie(w, userID, secret, 0, 0, false)
+}
+
+func SetLoginCookie(w http.ResponseWriter, userID int, secret string, identityID int64, lifetime time.Duration, secure bool) error {
+	age := sessionMaxAgeSeconds
+	if identityID != 0 {
+		age = int(lifetime / time.Second)
+	}
+	token, err := createSessionToken(userID, secret, identityID, age)
 	if err != nil {
 		return err
 	}
@@ -84,7 +93,8 @@ func SetSessionCookie(w http.ResponseWriter, userID int, secret string) error {
 		Name:     sessionCookieName,
 		Value:    token,
 		Path:     "/",
-		MaxAge:   sessionMaxAgeSeconds,
+		MaxAge:   age,
+		Secure:   secure,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 	})
@@ -129,7 +139,7 @@ func ReadSessionToken(token, secret string) (*Identity, bool) {
 		return nil, false
 	}
 	expFloat, ok := payload["exp"].(float64)
-	if !ok || time.Now().Unix() > int64(expFloat) {
+	if !ok || time.Now().Unix() >= int64(expFloat) {
 		return nil, false
 	}
 	sub, _ := payload["sub"].(string)
@@ -139,7 +149,8 @@ func ReadSessionToken(token, secret string) (*Identity, bool) {
 		if err != nil {
 			return nil, false
 		}
-		return &Identity{UserID: &id}, true
+		link, _ := payload["identity"].(float64)
+		return &Identity{UserID: &id, IdentityID: int64(link)}, true
 	}
 	if sub != "" {
 		return &Identity{Username: &sub}, true
@@ -159,11 +170,11 @@ func randomHex(size int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func createSessionToken(userID int, secret string) (string, error) {
+func createSessionToken(userID int, secret string, identityID int64, age int) (string, error) {
 	payload := map[string]any{
 		"sub": strconv.Itoa(userID),
-		"typ": "user_id",
-		"exp": time.Now().Add(sessionMaxAgeSeconds * time.Second).Unix(),
+		"typ": "user_id", "identity": identityID,
+		"exp": time.Now().Add(time.Duration(age) * time.Second).Unix(),
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
